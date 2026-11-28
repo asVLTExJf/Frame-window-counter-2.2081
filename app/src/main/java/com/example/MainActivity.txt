@@ -1,0 +1,113 @@
+package com.example.serverchecker
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.Bundle
+import android.text.InputType
+import android.view.ViewGroup
+import android.widget.*
+import java.util.Collections
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+class MainActivity : Activity() {
+    private lateinit var out: TextView
+    private val log = StringBuilder()
+    private val working = Collections.synchronizedList(mutableListOf<Server>())
+    @Volatile private var running = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val p = (16 * resources.displayMetrics.density).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(p, p * 2, p, p)
+        }
+        val key = EditText(this).apply {
+            hint = "Ссылка подписки Happ (https://...) или ключи vless://..."
+            minLines = 3
+            maxLines = 6
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        }
+        val site = EditText(this).apply {
+            hint = "https://сайт.com"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val first = CheckBox(this).apply { text = "Остановиться на первом рабочем"; isChecked = true }
+        val go = Button(this).apply { text = "Проверить" }
+        val copy = Button(this).apply { text = "Копировать рабочие ключи" }
+        out = TextView(this).apply { setTextIsSelectable(true); textSize = 14f }
+        val sv = ScrollView(this).apply { addView(out) }
+
+        listOf(key, site, first, go, copy).forEach { root.addView(it) }
+        root.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        setContentView(root)
+
+        go.setOnClickListener {
+            if (running) return@setOnClickListener
+            var s = site.text.toString().trim()
+            if (s.isEmpty()) { say("Введи ссылку на сайт"); return@setOnClickListener }
+            if (!s.startsWith("http")) s = "https://$s"
+            start(key.text.toString(), s, first.isChecked)
+        }
+        copy.setOnClickListener {
+            val text = working.joinToString("\n") { it.link }
+            if (text.isEmpty()) { Toast.makeText(this, "Рабочих серверов пока нет", Toast.LENGTH_SHORT).show(); return@setOnClickListener }
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("keys", text))
+            Toast.makeText(this, "Скопировано", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun say(line: String) {
+        synchronized(log) { log.append(line).append("\n\n") }
+        runOnUiThread { out.text = synchronized(log) { log.toString() } }
+    }
+
+    private fun start(key: String, site: String, stopFirst: Boolean) {
+        running = true
+        working.clear()
+        synchronized(log) { log.setLength(0) }
+        Thread {
+            try {
+                val checker = Checker(this)
+                say("Проверяю без VPN…")
+                val d = checker.direct(site)
+                say("${if (d.ok) "✅" else "❌"} Без VPN — ${d.info}")
+
+                if (key.isBlank()) { say("Ключ не введён, проверил только без VPN."); return@Thread }
+                say("Загружаю список серверов…")
+                val servers = Parser.load(key)
+                if (servers.isEmpty()) {
+                    say("Серверов не найдено. Нужна обычная ссылка подписки (https://…) или ключи vless:// vmess:// trojan:// ss://")
+                    return@Thread
+                }
+                say("Серверов: ${servers.size}. Проверяю…")
+
+                val stop = AtomicBoolean(false)
+                val pool = Executors.newFixedThreadPool(4)
+                servers.forEachIndexed { i, s ->
+                    pool.execute {
+                        if (stop.get()) return@execute
+                        val r = try { checker.viaServer(s, 21000 + i, site) } catch (e: Exception) { Res(false, e.message ?: "ошибка") }
+                        if (r.ok) { working.add(s); if (stopFirst) stop.set(true) }
+                        say("${if (r.ok) "✅" else "❌"} ${s.name} — ${r.info}")
+                    }
+                }
+                pool.shutdown()
+                pool.awaitTermination(30, TimeUnit.MINUTES)
+
+                say(
+                    if (working.isNotEmpty()) "ГОТОВО. Рабочих серверов: ${working.size}:\n" + working.joinToString("\n") { "• " + it.name } + "\n\nНажми «Копировать рабочие ключи» и вставь в Happ."
+                    else if (d.ok) "ГОТОВО. Через серверы не открылось, но без VPN сайт работает."
+                    else "ГОТОВО. Ни один вариант не открыл сайт."
+                )
+            } catch (e: Exception) {
+                say("Ошибка: ${e.message}")
+            } finally {
+                running = false
+            }
+        }.start()
+    }
+}
