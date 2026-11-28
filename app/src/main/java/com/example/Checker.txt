@@ -1,0 +1,240 @@
+package com.example.serverchecker
+
+import android.content.Context
+import android.util.Base64
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.Socket
+import java.net.URLDecoder
+import java.util.concurrent.TimeUnit
+
+data class Server(val name: String, val link: String, val outbound: JSONObject)
+data class Res(val ok: Boolean, val info: String)
+
+object Parser {
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    fun load(input: String): List<Server> {
+        val text = input.trim()
+        val raw = if (text.startsWith("http://") || text.startsWith("https://")) {
+            val req = Request.Builder().url(text).header("User-Agent", "Happ/2.0.0").build()
+            http.newCall(req).execute().use { it.body?.string().orEmpty() }
+        } else text
+        val body = decode(raw)
+        return body.lines().map { it.trim() }.filter { it.contains("://") }
+            .mapNotNull { runCatching { parseLink(it) }.getOrNull() }
+    }
+
+    private fun pad(s: String): String {
+        var b = s.filter { !it.isWhitespace() }.replace('-', '+').replace('_', '/')
+        while (b.length % 4 != 0) b += "="
+        return b
+    }
+
+    private fun b64(s: String) = String(Base64.decode(pad(s), Base64.DEFAULT))
+
+    private fun decode(s: String): String {
+        val t = s.trim()
+        if (t.contains("://")) return t
+        return try { b64(t) } catch (e: Exception) { t }
+    }
+
+    private fun dec(s: String) = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+
+    private fun parseLink(link: String): Server? {
+        val scheme = link.substringBefore("://").lowercase()
+        return when (scheme) {
+            "vless", "trojan" -> urlStyle(link, scheme)
+            "vmess" -> vmess(link)
+            "ss" -> shadowsocks(link)
+            else -> null
+        }
+    }
+
+    private fun stream(q: Map<String, String>): JSONObject {
+        var net = q["type"] ?: "tcp"
+        if (net == "h2") net = "http"
+        if (net == "splithttp") net = "xhttp"
+        val sec = q["security"] ?: "none"
+        val s = JSONObject().put("network", net).put("security", sec)
+        val host = q["host"].orEmpty()
+        val sni = q["sni"].orEmpty().ifEmpty { host }
+        val fp = q["fp"].orEmpty().ifEmpty { "chrome" }
+        when (sec) {
+            "tls" -> {
+                val t = JSONObject().put("serverName", sni).put("fingerprint", fp)
+                    .put("allowInsecure", q["allowInsecure"] == "1")
+                q["alpn"]?.takeIf { it.isNotEmpty() }?.let { t.put("alpn", JSONArray(it.split(','))) }
+                s.put("tlsSettings", t)
+            }
+            "reality" -> s.put(
+                "realitySettings", JSONObject().put("serverName", sni).put("fingerprint", fp)
+                    .put("publicKey", q["pbk"].orEmpty()).put("shortId", q["sid"].orEmpty())
+                    .put("spiderX", q["spx"].orEmpty())
+            )
+        }
+        val path = q["path"].orEmpty().ifEmpty { "/" }
+        when (net) {
+            "ws" -> {
+                val w = JSONObject().put("path", path)
+                if (host.isNotEmpty()) w.put("headers", JSONObject().put("Host", host))
+                s.put("wsSettings", w)
+            }
+            "grpc" -> s.put("grpcSettings", JSONObject().put("serviceName", q["serviceName"].orEmpty()))
+            "httpupgrade" -> s.put("httpupgradeSettings", JSONObject().put("path", path).put("host", host))
+            "xhttp" -> s.put(
+                "xhttpSettings",
+                JSONObject().put("path", path).put("host", host).put("mode", q["mode"] ?: "auto")
+            )
+        }
+        return s
+    }
+
+    private fun urlStyle(link: String, scheme: String): Server {
+        val rest = link.substringAfter("://")
+        val noFrag = rest.substringBefore('#')
+        val main = noFrag.substringBefore('?')
+        val q = noFrag.substringAfter('?', "").split('&').filter { it.contains('=') }
+            .associate { it.substringBefore('=') to dec(it.substringAfter('=')) }
+            .toMutableMap()
+        val user = dec(main.substringBeforeLast('@'))
+        val hostPort = main.substringAfterLast('@').trimEnd('/')
+        val host = hostPort.substringBeforeLast(':').trim('[', ']')
+        val port = hostPort.substringAfterLast(':').toInt()
+        val name = dec(rest.substringAfter('#', "")).ifBlank { "$host:$port" }
+        val out = JSONObject().put("protocol", scheme)
+        if (scheme == "vless") {
+            val u = JSONObject().put("id", user).put("encryption", q["encryption"] ?: "none")
+                .put("flow", q["flow"].orEmpty())
+            out.put("settings", JSONObject().put("vnext", JSONArray().put(
+                JSONObject().put("address", host).put("port", port).put("users", JSONArray().put(u))
+            )))
+        } else {
+            if (!q.containsKey("security")) q["security"] = "tls"
+            out.put("settings", JSONObject().put("servers", JSONArray().put(
+                JSONObject().put("address", host).put("port", port).put("password", user)
+            )))
+        }
+        out.put("streamSettings", stream(q))
+        return Server(name, link, out)
+    }
+
+    private fun vmess(link: String): Server {
+        val j = JSONObject(b64(link.substringAfter("://")))
+        val host = j.getString("add")
+        val port = j.get("port").toString().toInt()
+        val q = mapOf(
+            "type" to j.optString("net", "tcp").ifEmpty { "tcp" },
+            "security" to if (j.optString("tls") == "tls") "tls" else "none",
+            "sni" to j.optString("sni"),
+            "host" to j.optString("host"),
+            "path" to j.optString("path"),
+            "serviceName" to j.optString("path"),
+            "alpn" to j.optString("alpn")
+        )
+        val user = JSONObject().put("id", j.getString("id"))
+            .put("alterId", j.optString("aid", "0").toIntOrNull() ?: 0)
+            .put("security", j.optString("scy", "auto").ifEmpty { "auto" })
+        val out = JSONObject().put("protocol", "vmess")
+            .put("settings", JSONObject().put("vnext", JSONArray().put(
+                JSONObject().put("address", host).put("port", port).put("users", JSONArray().put(user))
+            )))
+            .put("streamSettings", stream(q))
+        return Server(j.optString("ps").ifBlank { "$host:$port" }, link, out)
+    }
+
+    private fun shadowsocks(link: String): Server {
+        val rest = link.substringAfter("://")
+        val name = dec(rest.substringAfter('#', ""))
+        val noFrag = rest.substringBefore('#').substringBefore('?')
+        val (cred, hp) = if ('@' in noFrag) {
+            noFrag.substringBeforeLast('@') to noFrag.substringAfterLast('@')
+        } else {
+            val d = b64(noFrag)
+            d.substringBeforeLast('@') to d.substringAfterLast('@')
+        }
+        val info = if (cred.contains(':')) dec(cred) else b64(cred)
+        val host = hp.substringBeforeLast(':').trim('[', ']')
+        val port = hp.substringAfterLast(':').trimEnd('/').toInt()
+        val out = JSONObject().put("protocol", "shadowsocks").put(
+            "settings", JSONObject().put("servers", JSONArray().put(
+                JSONObject().put("address", host).put("port", port)
+                    .put("method", info.substringBefore(':')).put("password", info.substringAfter(':'))
+            ))
+        )
+        return Server(name.ifBlank { "$host:$port" }, link, out)
+    }
+}
+
+class Checker(private val ctx: Context) {
+    private val exe = File(ctx.applicationInfo.nativeLibraryDir, "libxray.so")
+
+    private fun fetch(client: OkHttpClient, site: String): Res = try {
+        val t0 = System.nanoTime()
+        val req = Request.Builder().url(site)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36")
+            .build()
+        client.newCall(req).execute().use { r ->
+            val ms = (System.nanoTime() - t0) / 1_000_000
+            Res(r.code in 200..399, "HTTP ${r.code}, $ms мс")
+        }
+    } catch (e: Exception) {
+        Res(false, e.javaClass.simpleName + (e.message?.let { ": " + it.take(60) } ?: ""))
+    }
+
+    private fun builder() = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(true)
+
+    fun direct(site: String): Res = fetch(builder().build(), site)
+
+    fun viaServer(server: Server, port: Int, site: String): Res {
+        if (!exe.exists()) return Res(false, "в APK нет libxray.so (телефон не arm64?)")
+        val cfg = JSONObject()
+            .put("log", JSONObject().put("loglevel", "error"))
+            .put("inbounds", JSONArray().put(
+                JSONObject().put("listen", "127.0.0.1").put("port", port).put("protocol", "socks")
+                    .put("settings", JSONObject().put("auth", "noauth").put("udp", false))
+            ))
+            .put("outbounds", JSONArray().put(server.outbound))
+        val f = File(ctx.filesDir, "cfg_$port.json")
+        f.writeText(cfg.toString())
+        val pb = ProcessBuilder(exe.path, "run", "-c", f.path).redirectErrorStream(true)
+        pb.environment()["XRAY_LOCATION_ASSET"] = ctx.filesDir.path
+        val p = pb.start()
+        try {
+            if (!waitPort(port, 4000)) {
+                val err = if (!p.isAlive) p.inputStream.bufferedReader().readText().take(150) else ""
+                return Res(false, "xray не запустился $err")
+            }
+            val client = builder().proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))).build()
+            return fetch(client, site)
+        } finally {
+            p.destroyForcibly()
+            f.delete()
+        }
+    }
+
+    private fun waitPort(port: Int, ms: Long): Boolean {
+        val end = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < end) {
+            try {
+                Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 200) }
+                return true
+            } catch (_: Exception) {
+                Thread.sleep(100)
+            }
+        }
+        return false
+    }
+}
